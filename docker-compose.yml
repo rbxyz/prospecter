@@ -52,14 +52,16 @@ services:
       DATABASE_SAVE_MESSAGE_UPDATE: "true"
       DATABASE_SAVE_DATA_CONTACTS: "true"
       DATABASE_SAVE_DATA_CHATS: "true"
-      DATABASE_SAVE_DATA_HISTORIC: "false"
+      # Guarda o histórico que o WhatsApp manda ao conectar o número; sem isso o espelho só tem o que chegou depois.
+      DATABASE_SAVE_DATA_HISTORIC: "true"
       CACHE_REDIS_ENABLED: "true"
       CACHE_REDIS_URI: redis://redis:6379/6
       CACHE_REDIS_PREFIX_KEY: evolution
       CACHE_REDIS_SAVE_INSTANCES: "false"
       CACHE_LOCAL_ENABLED: "false"
       CONFIG_SESSION_PHONE_CLIENT: Prospecter
-      CONFIG_SESSION_PHONE_NAME: Chrome
+      # Desktop (e não Chrome) faz o WhatsApp mandar o histórico completo junto com syncFullHistory.
+      CONFIG_SESSION_PHONE_NAME: Desktop
       QRCODE_LIMIT: "30"
     volumes:
       - evolution_instances:/evolution/instances

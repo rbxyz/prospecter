@@ -129,6 +129,22 @@ Como funciona:
 
 Para desconectar, use o celular: WhatsApp Business → Configurações → Conta → Business Platform → Desconectar. Excluir o número no painel só o tira do Prospecter.
 
+## Prospecção por e-mail (SMTP)
+
+1. Painel → Números → **+ Conta de e-mail**: servidor, porta (587 STARTTLS ou 465 TLS), usuário, senha e remetente. O Prospecter testa o login antes de salvar. No Google Workspace/Gmail use `smtp.gmail.com` com uma senha de app; no Microsoft 365, `smtp.office365.com` com o SMTP autenticado liberado na caixa.
+2. Crie a campanha com o canal "E-mail", com assunto e corpo (variáveis e variações valem nos dois). Para rastrear cliques, use `?utm_source=email&utm_medium=prospecter&utm_content=lead_{{lead}}` nos links.
+3. Importe contatos com a coluna `email` (CSV ou WatchTower). Quem não tem e-mail válido fica de fora.
+
+Como funciona:
+
+- O limite diário, o intervalo e os horários sorteados valem por conta, como nos números.
+- Todo e-mail sai com rodapé e cabeçalho `List-Unsubscribe`. Com `PUBLIC_URL` em HTTPS público, o link `/unsubscribe/...` descadastra (o Gmail e o Outlook mostram o botão "Cancelar inscrição"). Sem isso, o rodapé pede para responder "SAIR" e o descadastro é feito à mão na aba Descadastrados, que também aceita e-mail.
+- Endereço recusado pelo servidor vira "E-mail inválido". Senha errada, servidor fora do ar ou cota diária estourada tiram a conta dos disparos sem gastar tentativas; corrija e clique em "Testar conexão".
+- O registro de envios vale entre canais: quem já recebeu WhatsApp não recebe o primeiro e-mail, e vice-versa.
+- Respostas e bounces chegam na caixa da conta: o Prospecter ainda não lê a caixa (IMAP).
+
+Para não queimar o domínio: SPF, DKIM e DMARC configurados, limite diário baixo no começo (20 a 50) e, de preferência, um domínio ou subdomínio separado do principal.
+
 ## Desenvolvimento
 
 App no host, infraestrutura no Docker:

@@ -56,42 +56,51 @@ export function parseCsv(input: string): Record<string, string>[] {
 
 const PHONE_COLUMNS = ['telefone', 'phone', 'celular', 'whatsapp', 'numero', 'fone', 'tel'];
 const NAME_COLUMNS = ['nome', 'name', 'contato', 'cliente'];
+const EMAIL_COLUMNS = ['email', 'e-mail', 'e_mail', 'mail'];
 
 export interface ImportedContact {
   phoneRaw: string;
+  emailRaw: string;
   name: string;
   vars: Record<string, string>;
 }
 
-/** Separa telefone e nome das demais colunas (que viram variáveis do template). */
+/** Separa telefone, e-mail e nome das demais colunas (que viram variáveis do template). */
 export function toContacts(records: Record<string, string>[]): ImportedContact[] {
   return records.map((r) => {
     const phoneCol = PHONE_COLUMNS.find((c) => c in r);
     const nameCol = NAME_COLUMNS.find((c) => c in r);
+    const emailCol = EMAIL_COLUMNS.find((c) => c in r);
     const vars = { ...r };
     if (phoneCol) delete vars[phoneCol];
     if (nameCol) delete vars[nameCol];
+    if (emailCol) delete vars[emailCol];
     return {
       phoneRaw: phoneCol ? r[phoneCol] : '',
+      emailRaw: emailCol ? r[emailCol] : '',
       name: nameCol ? r[nameCol] : '',
       vars,
     };
   });
 }
 
-/** Aceita CSV com cabeçalho (telefone, nome, ...) ou uma lista simples com um telefone por linha. */
+/**
+ * Aceita CSV com cabeçalho (telefone e/ou email, nome, ...) ou uma lista simples com um telefone
+ * ou e-mail por linha (com nome opcional depois do separador).
+ */
 export function parseContactsInput(input: string): ImportedContact[] {
   const firstLine = input.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0] ?? '';
   const hasHeader = firstLine
     .split(/[;,\t]/)
-    .some((cell) => PHONE_COLUMNS.includes(varKey(cell.replace(/"/g, ''))));
+    .some((cell) => [...PHONE_COLUMNS, ...EMAIL_COLUMNS].includes(varKey(cell.replace(/"/g, ''))));
   if (hasHeader) return toContacts(parseCsv(input));
   return input
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean)
     .map((line) => {
-      const [phoneRaw, ...rest] = line.split(/[;,\t]/);
-      return { phoneRaw, name: rest.join(' ').trim(), vars: {} };
+      const [first, ...rest] = line.split(/[;,\t]/);
+      const isEmail = first.includes('@');
+      return { phoneRaw: isEmail ? '' : first, emailRaw: isEmail ? first.trim() : '', name: rest.join(' ').trim(), vars: {} };
     });
 }

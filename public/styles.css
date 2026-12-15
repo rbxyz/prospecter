@@ -141,9 +141,11 @@ menu { display: flex; justify-content: flex-end; gap: 8px; padding: 0; margin: 1
 .kind { display: flex; flex-direction: column; gap: 2px; font-size: 13px; color: var(--muted); padding: 8px 12px; border-left: 3px solid var(--border); }
 .kind b { color: var(--text); }
 .kind:first-child { border-color: var(--primary); }
-.kind:last-child { border-color: var(--info); }
+.kind:nth-child(2) { border-color: var(--info); }
+.kind:nth-child(3) { border-color: #b7791f; }
 .badge.kind-qr { background: #e3f6ea; color: var(--primary); }
 .badge.kind-cloud { background: #e5edfd; color: var(--info); }
+.badge.kind-email { background: #fdf3e1; color: #b7791f; }
 
 .steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; counter-reset: step; }
 .steps > li { position: relative; padding-left: 30px; font-size: 14px; counter-increment: step; }
@@ -169,7 +171,7 @@ menu { display: flex; justify-content: flex-end; gap: 8px; padding: 0; margin: 1
 pre.template-body { background: #dcf8c6; color: #111; padding: 8px 10px; border-radius: 8px; margin: 0 0 10px; font-family: inherit; }
 .params { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0 10px; }
 
-fieldset.seg { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; border: none; padding: 0; }
+fieldset.seg { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; border: none; padding: 0; }
 fieldset.seg legend { margin-bottom: 4px; }
 fieldset.seg label { flex-direction: row; align-items: flex-start; gap: 8px; margin: 0; padding: 10px; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; }
 fieldset.seg label:has(input:checked) { border-color: var(--primary); background: color-mix(in srgb, var(--primary) 8%, transparent); }
@@ -201,6 +203,7 @@ td.clip { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-spa
 @media (prefers-color-scheme: dark) {
   .badge.kind-qr, .badge.origin-app { background: #173826; }
   .badge.kind-cloud, .badge.origin-api { background: #1b2b4a; }
+  .badge.kind-email { background: #3a2c12; color: #e0a84a; }
   .badge.origin-history { background: #2e1f4a; color: #b794f6; }
   .msg.me { background: #1f4d36; color: var(--text); }
   .msg.me small { color: var(--muted); }
@@ -210,3 +213,6 @@ td.clip { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-spa
 .badge.blocked { background: #fbe6e3; color: var(--danger); }
 .preview .error { color: var(--danger); margin: 0; font-size: 14px; }
 @media (prefers-color-scheme: dark) { .badge.blocked { background: #3f1d19; } }
+
+/* Campos de uma forma de envio de e-mail que não está escolhida */
+[data-transport][hidden] { display: none !important; }

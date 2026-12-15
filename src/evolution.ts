@@ -41,6 +41,17 @@ export interface EvolutionInstance {
   profilePicUrl: string | null;
 }
 
+export interface EvolutionSettings {
+  rejectCall: boolean;
+  msgCall?: string;
+  groupsIgnore: boolean;
+  alwaysOnline: boolean;
+  readMessages: boolean;
+  readStatus: boolean;
+  syncFullHistory: boolean;
+  wavoipToken?: string;
+}
+
 export interface QrCode {
   pairingCode?: string | null;
   code?: string;
@@ -60,7 +71,15 @@ export const evolution = {
       rejectCall: false,
       alwaysOnline: false,
       readMessages: false,
+      syncFullHistory: true,
     }),
+
+  findSettings: (instanceName: string) =>
+    request<EvolutionSettings | null>('GET', `/settings/find/${enc(instanceName)}`),
+
+  /** Grava todas as configurações da instância de uma vez (o que faltar vira false). */
+  setSettings: (instanceName: string, settings: EvolutionSettings) =>
+    request('POST', `/settings/set/${enc(instanceName)}`, settings),
 
   setWebhook: (instanceName: string) =>
     request('POST', `/webhook/set/${enc(instanceName)}`, {

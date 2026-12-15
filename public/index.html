@@ -40,6 +40,7 @@
             <button class="primary">+ Número QR Code</button>
           </form>
           <button data-open-cloud>+ Número Coex</button>
+          <button data-open-email>+ Conta de e-mail</button>
         </div>
       </div>
       <div class="kinds">
@@ -50,6 +51,10 @@
         <div class="kind">
           <b>Coex (Cloud API da Meta)</b>
           <span>O número continua no WhatsApp Business do celular. Dispara só templates aprovados (cobrados por entrega); as respostas seguem no celular.</span>
+        </div>
+        <div class="kind">
+          <b>E-mail (SMTP ou API da Hostinger)</b>
+          <span>Conta de e-mail do seu domínio (Hostinger pela Mail API, Google Workspace ou Microsoft 365 por SMTP). Dispara texto com variações, sempre com link de descadastro; as respostas chegam na caixa da conta.</span>
         </div>
       </div>
       <div id="instance-list" class="grid"></div>
@@ -109,6 +114,7 @@
       <p class="hint">
         Espelho de tudo que foi falado em cada número: campanhas, o que você mandou pelo celular e as respostas.
         Os números QR Code sincronizam a cada 30 min; os Coex chegam na hora pelos webhooks.
+        O histórico anterior de um número QR Code só vem quando ele é conectado: para trazê-lo, desconecte e leia o QR Code de novo.
       </p>
       <div id="conv-sync-result" class="hint"></div>
       <div class="table-wrap"><table>
@@ -131,13 +137,13 @@
       <div class="toolbar">
         <h2>Descadastrados</h2>
         <form id="form-optout" class="inline">
-          <input name="phone" placeholder="Telefone para bloquear" required>
+          <input name="phone" placeholder="Telefone ou e-mail para bloquear" required>
           <button>Bloquear</button>
         </form>
       </div>
-      <p class="hint">Contatos que pediram para sair (ou foram bloqueados manualmente) nunca recebem mensagens de nenhuma campanha.</p>
+      <p class="hint">Contatos que pediram para sair (pelo WhatsApp, pelo link do e-mail ou bloqueados manualmente) nunca recebem mensagens de nenhuma campanha.</p>
       <div class="table-wrap"><table>
-        <thead><tr><th>Telefone</th><th>Nome</th><th>Desde</th><th></th></tr></thead>
+        <thead><tr><th>Telefone / e-mail</th><th>Nome</th><th>Desde</th><th></th></tr></thead>
         <tbody id="optout-list"></tbody>
       </table></div>
     </section>
@@ -235,15 +241,29 @@
           <span><b>QR Code</b><small>Texto livre com variações, sem custo por mensagem</small></span></label>
         <label><input type="radio" name="provider" value="cloud">
           <span><b>Coex · Cloud API</b><small>Template aprovado pela Meta, cobrado por entrega</small></span></label>
+        <label><input type="radio" name="provider" value="email">
+          <span><b>E-mail</b><small>Pelas contas SMTP conectadas, com descadastro automático</small></span></label>
       </fieldset>
+
+      <div id="campaign-subject" hidden>
+        <label>Assunto
+          <input name="subject" placeholder="{Uma ideia|Uma sugestão} para a {{empresa}}">
+        </label>
+      </div>
 
       <div id="campaign-evolution">
         <label>Mensagem
           <textarea name="template" rows="6" placeholder="{Oi|Olá} {{primeiro_nome}}, tudo bem? ..."></textarea>
         </label>
         <p class="hint">
-          Variáveis: <code>{{nome}}</code> <code>{{primeiro_nome}}</code> <code>{{telefone}}</code> e qualquer coluna do CSV (ex.: <code>{{empresa}}</code>).
+          Variáveis: <code>{{nome}}</code> <code>{{primeiro_nome}}</code> <code>{{telefone}}</code> <code>{{lead}}</code> (id do contato, para o <code>utm_content</code> dos links) e qualquer coluna do CSV (ex.: <code>{{empresa}}</code>).
           Variações aleatórias: <code>{Oi|Olá|E aí}</code> — ajudam a não enviar textos idênticos.
+        </p>
+        <p class="hint" id="campaign-email-hint" hidden>
+          No e-mail também dá para usar <code>{{email}}</code> e variações no assunto. Para rastrear quem clicou, use nos links<br>
+          <code>?utm_source=email&amp;utm_medium=prospecter&amp;utm_content=lead_{{lead}}</code> (<code>{{lead}}</code> é o id do contato; no envio de teste vira "teste"). O rodapé com o link de descadastro é acrescentado
+          em todo envio (e o cabeçalho <code>List-Unsubscribe</code>, que o Gmail e o Outlook exigem). Sem <code>PUBLIC_URL</code> com HTTPS,
+          o rodapé pede para responder "SAIR" e o descadastro é feito à mão na aba Descadastrados.
         </p>
       </div>
 
@@ -293,8 +313,8 @@
       <h3>Importar contatos</h3>
       <input type="hidden" name="id">
       <p class="hint">
-        CSV com cabeçalho — a coluna <code>telefone</code> é obrigatória, <code>nome</code> é opcional e as demais viram variáveis.
-        Separador <code>,</code> ou <code>;</code>. Também aceita um telefone por linha.
+        CSV com cabeçalho — a coluna <code>telefone</code> é obrigatória nas campanhas de WhatsApp e a <code>email</code> nas de e-mail;
+        <code>nome</code> é opcional e as demais viram variáveis. Separador <code>,</code> ou <code>;</code>. Também aceita um telefone ou e-mail por linha.
       </p>
       <input type="file" id="import-file" accept=".csv,.txt,text/csv,text/plain">
       <textarea name="input" rows="10" placeholder="telefone;nome;empresa&#10;11999998888;Maria Silva;Acme"></textarea>
@@ -316,13 +336,13 @@
           <option value="pending">Na fila</option>
           <option value="sent">Enviadas</option>
           <option value="failed">Falharam</option>
-          <option value="invalid">Sem WhatsApp</option>
+          <option value="invalid">Sem WhatsApp / e-mail inválido</option>
           <option value="skipped">Puladas</option>
           <option value="blocked">Bloqueadas</option>
         </select>
       </div>
       <div class="table-wrap"><table>
-        <thead><tr><th>Status</th><th>Contato</th><th>Telefone</th><th>Número</th><th>Enviada</th><th>Respondeu</th><th>Detalhe</th></tr></thead>
+        <thead><tr><th>Status</th><th>Contato</th><th>Destino</th><th>Enviou</th><th>Enviada</th><th>Respondeu</th><th>Detalhe</th></tr></thead>
         <tbody id="messages-list"></tbody>
       </table></div>
       <menu><button value="close">Fechar</button></menu>
@@ -346,8 +366,9 @@
       <h3>Envio de teste</h3>
       <input type="hidden" name="template">
       <input type="hidden" name="campaignId">
-      <label>Enviar pelo número<select name="instance" required></select></label>
-      <label>Para o telefone (o seu)<input name="phone" required placeholder="11999998888"></label>
+      <label><span id="test-instance-label">Enviar pelo número</span><select name="instance" required></select></label>
+      <label id="test-phone-wrap">Para o telefone (o seu)<input name="phone" required placeholder="11999998888"></label>
+      <label id="test-email-wrap" hidden>Para o e-mail (o seu)<input name="email" type="email" placeholder="voce@empresa.com.br"></label>
       <label>Nome do contato<input name="name" placeholder="vazio = usa os dados do próximo contato da fila"></label>
       <div id="test-result" class="result"></div>
       <menu>
@@ -376,6 +397,56 @@
       <menu>
         <button value="cancel" formnovalidate>Fechar</button>
         <button class="primary" value="save">Conferir e adicionar</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <!-- Modal: conta de e-mail (SMTP) -->
+  <dialog id="dlg-email">
+    <form method="dialog" id="form-email">
+      <h3 id="email-form-title">Adicionar conta de e-mail</h3>
+      <p class="hint">Use um domínio com SPF, DKIM e DMARC configurados, e comece com limite diário baixo (20 a 50).</p>
+      <input type="hidden" name="editing">
+      <label>Nome no Prospecter<input name="name" required pattern="[a-zA-Z0-9_\-]{2,40}" placeholder="email-comercial"></label>
+      <label>Como enviar
+        <select name="transport">
+          <option value="hostinger">API da Hostinger (Mail API)</option>
+          <option value="smtp">SMTP (Google Workspace, Microsoft 365, outros)</option>
+        </select>
+      </label>
+      <div data-transport="hostinger">
+        <p class="hint">
+          No hPanel, abra o e-mail do domínio → <b>Agentic Mail → API access</b> e crie um token com permissão de envio.
+          O token aparece uma vez só. O remetente é a própria caixa; se o token alcança mais de uma, informe qual abaixo.
+          A API não aceita "Responder para": as respostas chegam na própria caixa.
+        </p>
+        <label>Token da Mail API<input name="apiToken" type="password" autocomplete="new-password"></label>
+      </div>
+      <div data-transport="smtp">
+      <p class="hint">
+        Google Workspace/Gmail: <code>smtp.gmail.com</code>, porta 587, com uma <b>senha de app</b> (Conta Google → Segurança → Senhas de app).
+        Microsoft 365: <code>smtp.office365.com</code>, porta 587 (o SMTP autenticado precisa estar liberado na caixa).
+        Hostinger por SMTP: <code>smtp.hostinger.com</code>, porta 465.
+      </p>
+      <div class="row">
+        <label>Servidor SMTP<input name="host" required placeholder="smtp.gmail.com"></label>
+        <label>Porta<input name="port" type="number" min="1" max="65535" value="587" required></label>
+      </div>
+      <label class="check"><input type="checkbox" name="secure"> TLS direto (porta 465). Desmarcado usa STARTTLS (587).</label>
+      <div class="row">
+        <label>Usuário<input name="user" autocomplete="off" placeholder="voce@empresa.com.br"></label>
+        <label>Senha<input name="password" type="password" autocomplete="new-password" placeholder=""></label>
+      </div>
+      </div>
+      <div class="row">
+        <label>Nome do remetente<input name="fromName" placeholder="Ruan · Allpines"></label>
+        <label>E-mail do remetente<input name="fromEmail" type="email" placeholder="voce@empresa.com.br"></label>
+      </div>
+      <label data-transport="smtp">Responder para (opcional)<input name="replyTo" type="email" placeholder="vazio = o e-mail do remetente"></label>
+      <div id="email-result" class="result"></div>
+      <menu>
+        <button value="cancel" formnovalidate>Fechar</button>
+        <button class="primary" value="save">Testar e salvar</button>
       </menu>
     </form>
   </dialog>

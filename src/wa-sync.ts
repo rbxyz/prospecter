@@ -5,6 +5,7 @@ import {
   lidPhoneMap,
   toWaContacts,
   toWaMessage,
+  uniqueMessages,
   type EvoMessage,
   type WaContactRow,
   type WaMessageRow,
@@ -43,7 +44,7 @@ export async function upsertWa(instance: string, contacts: WaContactRow[], messa
         last_message_at = greatest(EXCLUDED.last_message_at, wa_contacts.last_message_at),
         synced_at = now()`;
   }
-  for (const part of chunks(messages)) {
+  for (const part of chunks(uniqueMessages(messages))) {
     await sql`
       INSERT INTO wa_messages ${sql(part.map((m) => ({ instance, ...m })))}
       ON CONFLICT (instance, wa_id) DO UPDATE SET

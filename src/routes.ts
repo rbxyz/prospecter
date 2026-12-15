@@ -12,6 +12,16 @@ import { cloudEventsSummary, receiveCloudWebhook, retryFailedEvents, validSignat
 import { config } from './config.ts';
 import { importContactsToCampaign, importCsvToCampaign } from './contacts.ts';
 import { sql } from './db.ts';
+import { emailAccount, sendEmail, setEmailStatus, SmtpError, unsubscribeUrl, verifyAccount, type SmtpAccount } from './email.ts';
+import {
+  buildEmail,
+  isPublicHttps,
+  normalizeEmail,
+  parseUnsubscribeToken,
+  renderEmail,
+  unsubscribeFooter,
+  validateEmailTemplate,
+} from './email-map.ts';
 import { evolution } from './evolution.ts';
 import { cloudCredentials, evolutionInstances, listInstances } from './instances.ts';
 import { normalizePhone, phoneKey } from './phone.ts';
@@ -37,6 +47,7 @@ const CAMPAIGN_FIELDS = {
   skipReplied: 'skip_replied',
   randomTimes: 'random_times',
   provider: 'provider',
+  subject: 'subject',
 } as const;
 
 function campaignColumns(body: Body): Record<string, unknown> {
@@ -49,7 +60,7 @@ function campaignColumns(body: Body): Record<string, unknown> {
   if (Number.isFinite(min) && Number.isFinite(max) && min > max) {
     throw Object.assign(new Error('O intervalo mínimo não pode ser maior que o máximo'), { statusCode: 400 });
   }
-  if (out.provider !== undefined && !['evolution', 'cloud'].includes(String(out.provider))) {
+  if (out.provider !== undefined && !['evolution', 'cloud', 'email'].includes(String(out.provider))) {
     throw Object.assign(new Error('Canal inválido'), { statusCode: 400 });
   }
   // Campanha da Cloud API: o texto é o corpo do template da Meta, com os valores de cada variável.
@@ -67,10 +78,15 @@ function campaignColumns(body: Body): Record<string, unknown> {
     };
     out.cloud_template = sql.json(clean as never);
     out.template = clean.body;
-  } else if (out.provider === 'evolution') {
+  } else if (out.provider === 'evolution' || out.provider === 'email') {
     out.cloud_template = null;
   }
-  if (out.template !== undefined && out.provider !== 'cloud') {
+  // Campanha de e-mail: assunto e corpo passam pela mesma validação de marcação.
+  if (out.provider === 'email') {
+    out.subject = String(out.subject ?? '').trim();
+    const errors = validateEmailTemplate(String(out.subject), String(out.template ?? ''));
+    if (errors.length) throw Object.assign(new Error(`E-mail inválido: ${errors.join('; ')}`), { statusCode: 400 });
+  } else if (out.template !== undefined && out.provider !== 'cloud') {
     const errors = validateTemplate(String(out.template));
     if (errors.length) throw Object.assign(new Error(`Mensagem inválida: ${errors.join('; ')}`), { statusCode: 400 });
   }
@@ -85,35 +101,48 @@ function campaignColumns(body: Body): Record<string, unknown> {
  * e resume o que seria bloqueado.
  */
 async function checkCampaign(id: string) {
-  const [campaign] = await sql<{ template: string; provider: string; cloud_template: CloudTemplate | null }[]>`
-    SELECT template, provider, cloud_template FROM campaigns WHERE id = ${id}`;
+  const [campaign] = await sql<{ template: string; subject: string | null; provider: string; cloud_template: CloudTemplate | null }[]>`
+    SELECT template, subject, provider, cloud_template FROM campaigns WHERE id = ${id}`;
   if (!campaign) return null;
-  const rows = await sql<{ name: string; phone: string; vars: Record<string, unknown> }[]>`
-    SELECT c.name, c.phone, c.vars
+  const rows = await sql<{ contact_id: number; name: string; phone: string | null; email: string | null; vars: Record<string, unknown> }[]>`
+    SELECT c.id AS contact_id, c.name, c.phone, c.email, c.vars
     FROM messages m JOIN contacts c ON c.id = m.contact_id
     WHERE m.campaign_id = ${id} AND m.status = 'pending'
     ORDER BY m.id`;
 
   const problems: Record<string, { count: number; examples: string[] }> = {};
   let blocked = 0;
+  const isEmail = campaign.provider === 'email';
   const cloudT = campaign.provider === 'cloud' ? campaign.cloud_template : null;
-  const render = (vars: ReturnType<typeof contactVars>) => (cloudT ? renderCloud(cloudT, vars) : renderChecked(campaign.template, vars));
+  const render = (vars: ReturnType<typeof contactVars>) => {
+    if (cloudT) return renderCloud(cloudT, vars);
+    if (!isEmail) return renderChecked(campaign.template, vars);
+    const e = renderEmail(campaign, vars);
+    return { text: emailPreviewText(e.subject, e.text), problems: e.problems };
+  };
   const checked = rows.map((r) => ({ ...r, ...render(contactVars(r)) }));
+  const label = (r: (typeof rows)[number]) => (isEmail ? r.email : r.phone) ?? '';
   for (const r of checked) {
     if (r.problems.length) blocked++;
     for (const p of r.problems) {
       problems[p] ??= { count: 0, examples: [] };
       problems[p].count++;
-      if (problems[p].examples.length < 5) problems[p].examples.push(r.name ? `${r.name} (${r.phone})` : r.phone);
+      if (problems[p].examples.length < 5) problems[p].examples.push(r.name ? `${r.name} (${label(r)})` : label(r));
     }
   }
   return {
     pending: rows.length,
-    usedVars: cloudT ? cloudTemplateVars(cloudT) : templateVars(campaign.template),
-    templateErrors: campaign.provider === 'cloud' ? validateCloudTemplate(cloudT) : validateTemplate(campaign.template),
+    usedVars: cloudT
+      ? cloudTemplateVars(cloudT)
+      : [...new Set([...(isEmail ? templateVars(campaign.subject ?? '') : []), ...templateVars(campaign.template)])],
+    templateErrors: cloudT
+      ? validateCloudTemplate(cloudT)
+      : isEmail
+        ? validateEmailTemplate(campaign.subject, campaign.template)
+        : validateTemplate(campaign.template),
     blocked,
     problems,
-    samples: checked.slice(0, 5).map((r) => ({ name: r.name, phone: r.phone, text: r.text, problems: r.problems })),
+    samples: checked.slice(0, 5).map((r) => ({ name: r.name, phone: r.phone, email: r.email, text: r.text, problems: r.problems })),
   };
 }
 
@@ -179,6 +208,84 @@ async function exportRows({ key, q }: { key: string; q: string }): Promise<Expor
     ORDER BY m.sent_at NULLS FIRST, m.wa_id`;
 }
 
+/** Como o e-mail sai (para prévias): assunto, corpo e o rodapé de descadastro que o envio acrescenta. */
+function emailPreviewText(subject: string, text: string): string {
+  const url = isPublicHttps(config.publicUrl) ? `${config.publicUrl}/unsubscribe/…` : null;
+  return `Assunto: ${subject}\n\n${text}\n\n--\n${unsubscribeFooter(url)}`;
+}
+
+type SmtpSettings = Omit<SmtpAccount, 'name'>;
+
+/**
+ * Lê do corpo os dados de uma conta de e-mail (SMTP ou Mail API da Hostinger). Em `current` (edição),
+ * campo ausente mantém o valor salvo, e senha ou token em branco continuam os mesmos.
+ */
+function smtpSettings(b: Body, current?: SmtpSettings): SmtpSettings {
+  const bad = (msg: string) => Object.assign(new Error(msg), { statusCode: 400 });
+  const pick = <T>(v: T | undefined | null | '', fallback: T): T => (v === undefined || v === null || v === '' ? fallback : v);
+  const transport = pick(b.transport, current?.email_transport ?? 'smtp');
+  if (transport !== 'smtp' && transport !== 'hostinger') throw bad('Forma de envio inválida');
+  if (transport === 'hostinger') {
+    const token = String(pick(b.apiToken, current?.api_token ?? '')).trim();
+    const fromRaw = String(pick(b.fromEmail, current?.from_email ?? '')).trim();
+    const fromEmail = fromRaw ? normalizeEmail(fromRaw) : '';
+    if (!token) throw bad('Informe o token da Mail API da Hostinger');
+    if (fromRaw && !fromEmail) throw bad('E-mail do remetente inválido');
+    return {
+      email_transport: 'hostinger',
+      api_token: token,
+      // A caixa é confirmada (e o resourceId gravado) pelo teste de conexão.
+      mailbox_id: current?.email_transport === 'hostinger' && current.from_email === fromEmail ? current.mailbox_id : null,
+      smtp_host: null,
+      smtp_port: null,
+      smtp_secure: null,
+      smtp_user: null,
+      smtp_password: null,
+      from_name: String(pick(b.fromName, current?.from_name ?? '')).trim() || null,
+      from_email: fromEmail ?? '',
+      // A API da Hostinger não aceita Reply-To: as respostas chegam na própria caixa.
+      reply_to: null,
+    };
+  }
+  const host = String(pick(b.host, current?.smtp_host ?? '')).trim();
+  const port = Number(pick(b.port, current?.smtp_port ?? 587));
+  const secure = b.secure === undefined ? (current?.smtp_secure ?? port === 465) : Boolean(b.secure);
+  const user = String(pick(b.user, current?.smtp_user ?? '')).trim();
+  const password = String(pick(b.password, current?.smtp_password ?? ''));
+  const fromEmail = normalizeEmail(pick(b.fromEmail, current?.from_email ?? ''));
+  const replyRaw = b.replyTo === undefined ? (current?.reply_to ?? '') : String(b.replyTo ?? '').trim();
+  const replyTo = replyRaw ? normalizeEmail(replyRaw) : null;
+  if (!host || /\s/.test(host)) throw bad('Informe o servidor SMTP (ex.: smtp.gmail.com)');
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw bad('Porta inválida');
+  if (!fromEmail) throw bad('Informe um e-mail de remetente válido');
+  if (replyRaw && !replyTo) throw bad('E-mail de resposta inválido');
+  if (user && !password) throw bad('Informe a senha (ou senha de app) da conta');
+  return {
+    email_transport: 'smtp',
+    api_token: null,
+    mailbox_id: null,
+    smtp_host: host,
+    smtp_port: port,
+    smtp_secure: secure,
+    smtp_user: user,
+    smtp_password: password,
+    from_name: String(pick(b.fromName, current?.from_name ?? '')).trim() || null,
+    from_email: fromEmail,
+    reply_to: replyTo,
+  };
+}
+
+const smtpMessage = (err: unknown) => {
+  const e = err as SmtpError;
+  if (!(err instanceof SmtpError)) return String((err as Error).message ?? err).slice(0, 500);
+  return [e.message, e.response && !e.message.includes(e.response) ? e.response : ''].filter(Boolean).join(' · ').slice(0, 500);
+};
+
+const UNSUBSCRIBE_PAGE = (title: string, body: string) =>
+  `<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
+  `<title>${title}</title><body style="font-family:system-ui,Arial,sans-serif;max-width:520px;margin:48px auto;padding:0 16px;color:#222">` +
+  `<h2>${title}</h2>${body}</body></html>`;
+
 const INSTANCE_NAME =/^[a-zA-Z0-9_-]{2,40}$/;
 
 export async function registerRoutes(app: FastifyInstance): Promise<void> {
@@ -221,8 +328,85 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     });
   });
 
+  // ---------- Descadastro por e-mail (link do rodapé e One-Click do List-Unsubscribe) ----------
+  // Fora da senha do painel (server.ts). O GET só mostra o botão: leitores de e-mail e antivírus abrem
+  // links sozinhos, e um GET que descadastrasse tiraria gente da lista sem ela pedir.
+  await app.register(async (scope) => {
+    scope.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string' }, (_req, body, done) => done(null, body));
+    scope.get('/unsubscribe/:token', async (req, reply) => {
+      const { token } = req.params as Body;
+      const ok = parseUnsubscribeToken(token, config.webhook.token) != null;
+      return reply
+        .type('text/html; charset=utf-8')
+        .send(
+          ok
+            ? UNSUBSCRIBE_PAGE(
+                'Descadastrar',
+                `<p>Confirme para não receber mais nossos e-mails.</p><form method="post"><button style="font-size:16px;padding:10px 18px">Descadastrar</button></form>`,
+              )
+            : UNSUBSCRIBE_PAGE('Link inválido', '<p>Este link de descadastro não é válido. Responda ao e-mail com a palavra SAIR.</p>'),
+        );
+    });
+    scope.post('/unsubscribe/:token', async (req, reply) => {
+      const { token } = req.params as Body;
+      const contactId = parseUnsubscribeToken(token, config.webhook.token);
+      if (contactId == null) return reply.code(400).type('text/html; charset=utf-8').send(UNSUBSCRIBE_PAGE('Link inválido', ''));
+      // Descadastra todos os contatos com o mesmo e-mail (e o próprio contato, mesmo sem e-mail).
+      const contacts = await sql<{ id: number }[]>`
+        SELECT id FROM contacts
+        WHERE id = ${contactId}
+           OR email_key = (SELECT email_key FROM contacts WHERE id = ${contactId} AND email_key IS NOT NULL)`;
+      for (const c of contacts) await optOutContact(Number(c.id));
+      if (contacts.length) console.log(`[email] contato ${contactId} se descadastrou pelo link`);
+      return reply
+        .type('text/html; charset=utf-8')
+        .send(UNSUBSCRIBE_PAGE('Pronto', '<p>Você não vai mais receber nossos e-mails.</p>'));
+    });
+  });
+
   // ---------- Números (instâncias) ----------
   app.get('/api/instances', async () => listInstances());
+
+  /** Conta de e-mail (SMTP): confere o login no servidor antes de cadastrar. */
+  app.post('/api/instances/email', async (req, reply) => {
+    const b = req.body as Body;
+    if (!INSTANCE_NAME.test(b.name ?? '')) {
+      return reply.code(400).send({ error: 'Nome inválido: use letras, números, "-" ou "_" (2 a 40 caracteres)' });
+    }
+    const s = smtpSettings(b);
+    const [taken] = await sql`SELECT name FROM instances WHERE name = ${b.name}`;
+    const inEvolution = (await evolutionInstances(true).catch(() => new Map())).has(b.name);
+    if (taken || inEvolution) return reply.code(409).send({ error: 'Já existe um número ou conta com esse nome' });
+    try {
+      Object.assign(s, await verifyAccount(s));
+    } catch (err) {
+      return reply.code(400).send({ error: `A conexão foi recusada: ${smtpMessage(err)}` });
+    }
+    await sql`
+      INSERT INTO instances ${sql({ name: b.name, provider: 'email', daily_limit: Number(b.dailyLimit) || 50, ...s, email_status: 'connected', email_checked_at: new Date() })}`;
+    return { name: b.name, ok: true };
+  });
+
+  /**
+   * Testa de novo a conexão (e salva mudanças nos dados, se vierem; senha em branco = mantém).
+   * Com sucesso, a conta volta para os disparos.
+   */
+  app.post('/api/instances/:name/email-check', async (req, reply) => {
+    const { name } = req.params as Body;
+    const current = await emailAccount(name);
+    if (!current) return reply.code(404).send({ error: 'Conta de e-mail não encontrada' });
+    const s = smtpSettings((req.body ?? {}) as Body, current);
+    try {
+      Object.assign(s, await verifyAccount(s));
+    } catch (err) {
+      const error = smtpMessage(err);
+      await setEmailStatus(name, 'error', error);
+      return reply.code(400).send({ error: `Falha na conexão: ${error}` });
+    }
+    await sql`UPDATE instances SET ${sql(s)} WHERE name = ${name} AND provider = 'email'`;
+    await setEmailStatus(name, 'connected', null);
+    return { ok: true };
+  });
 
   app.post('/api/instances', async (req, reply) => {
     const { name } = req.body as Body;
@@ -386,6 +570,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/instances/:name/logout', async (req, reply) => {
     const { name } = req.params as Body;
+    if (await emailAccount(name)) return reply.code(400).send({ error: 'Contas de e-mail não têm conexão para desconectar: desmarque "Usar nos disparos" ou exclua' });
     if (await cloudCredentials(name)) {
       return reply.code(400).send({ error: 'Números em Coex são desconectados pelo celular: WhatsApp Business → Configurações → Conta → Business Platform' });
     }
@@ -397,7 +582,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.delete('/api/instances/:name', async (req) => {
     const { name } = req.params as Body;
     // Número da Cloud API: só sai do Prospecter (a conexão com a Meta continua até desconectar pelo celular).
-    if (!(await cloudCredentials(name))) await evolution.deleteInstance(name);
+    // Conta de e-mail: só existe aqui.
+    const [row] = await sql<{ provider: string }[]>`SELECT provider FROM instances WHERE name = ${name}`;
+    if (!row || row.provider === 'evolution') await evolution.deleteInstance(name);
     await sql`DELETE FROM instances WHERE name = ${name}`;
     await evolutionInstances(true);
     return { ok: true };
@@ -498,7 +685,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const { id } = req.params as Body;
     const { status } = req.query as Body;
     return sql`
-      SELECT m.id, m.status, m.instance, m.text, m.error, m.sent_at, m.replied_at, m.delivered_at, m.read_at, c.phone, c.name
+      SELECT m.id, m.status, m.instance, m.text, m.error, m.sent_at, m.replied_at, m.delivered_at, m.read_at, c.phone, c.name,
+             coalesce(m.to_email, c.email) AS email
       FROM messages m JOIN contacts c ON c.id = m.contact_id
       WHERE m.campaign_id = ${id} ${status ? sql`AND m.status = ${status}` : sql``}
       ORDER BY coalesce(m.sent_at, m.created_at) DESC, m.id DESC
@@ -507,8 +695,24 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // ---------- Prévia e envio de teste ----------
   app.post('/api/preview', async (req) => {
-    const { template, cloudTemplate, name = 'Maria Silva', vars = {} } = req.body as Body;
-    const sample = contactVars({ name, phone: '5511999998888', vars: { empresa: 'Contábil Exemplo', cidade: 'Lajeado', ...vars } });
+    const { template, cloudTemplate, subject, name = 'Maria Silva', vars = {} } = req.body as Body;
+    const sample = contactVars({
+      name,
+      phone: '5511999998888',
+      email: 'maria@exemplo.com.br',
+      vars: { empresa: 'Contábil Exemplo', cidade: 'Lajeado', ...vars },
+    });
+    // E-mail: assunto + corpo + rodapé de descadastro, como o contato vai receber.
+    if (subject !== undefined) {
+      const errors = validateEmailTemplate(subject, template ?? '');
+      return {
+        samples: errors.length ? [] : [0, 1, 2].map(() => {
+          const e = renderEmail({ subject, template: template ?? '' }, sample);
+          return emailPreviewText(e.subject, e.text);
+        }),
+        errors,
+      };
+    }
     // Template da Cloud API: mostra o texto final com os valores definidos para cada variável.
     if (cloudTemplate) {
       const errors = validateCloudTemplate(cloudTemplate);
@@ -519,6 +723,40 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/test-send', async (req, reply) => {
     const { instance, phone, template, name = '', campaignId } = req.body as Body;
+    // Campanha de e-mail: envia para o endereço digitado, com assunto, rodapé e cabeçalhos reais.
+    const [emailCampaign] = campaignId
+      ? await sql<{ subject: string | null; template: string }[]>`
+          SELECT subject, template FROM campaigns WHERE id = ${campaignId} AND provider = 'email'`
+      : [];
+    if (emailCampaign) {
+      const to = normalizeEmail((req.body as Body).email);
+      if (!instance || !to) return reply.code(400).send({ error: 'Informe a conta de envio e um e-mail válido' });
+      const account = await emailAccount(instance);
+      if (!account) return reply.code(400).send({ error: 'Escolha uma conta de e-mail para testar esta campanha' });
+      const [next] = await sql<{ id: number; name: string; phone: string | null; email: string | null; vars: Record<string, unknown> }[]>`
+        SELECT c.id, c.name, c.phone, c.email, c.vars FROM messages m JOIN contacts c ON c.id = m.contact_id
+        WHERE m.campaign_id = ${campaignId} AND m.status = 'pending' ORDER BY m.id LIMIT 1`;
+      const vars = contactVars({ name: name || next?.name || '', phone: next?.phone ?? null, email: next?.email ?? to, vars: next?.vars ?? {} });
+      const e = renderEmail(emailCampaign, vars);
+      if (e.problems.length) return reply.code(400).send({ error: `Teste bloqueado: ${e.problems.join('; ')}` });
+      try {
+        await sendEmail(
+          account,
+          buildEmail({
+            from: { name: account.from_name, email: account.from_email },
+            replyTo: account.reply_to,
+            to: { name: name || next?.name || '', email: to },
+            subject: e.subject,
+            text: e.text,
+            // O link do teste descadastraria o contato da fila: vai o do rodapé sem link.
+            unsubscribeUrl: null,
+          }),
+        );
+      } catch (err) {
+        return reply.code(400).send({ error: `Falha no envio: ${smtpMessage(err)}` });
+      }
+      return { ok: true, text: emailPreviewText(e.subject, e.text), contact: name || next?.name || null };
+    }
     const number = normalizePhone(phone ?? '');
     if (!instance || !number || !template) return reply.code(400).send({ error: 'Informe número de envio, telefone e mensagem' });
     // Por padrão usa os dados do próximo contato da fila, para o teste mostrar a mensagem real.
@@ -556,12 +794,27 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   );
 
   app.get('/api/opt-outs', async () =>
-    sql`SELECT id, phone, name, opted_out_at FROM contacts WHERE opted_out_at IS NOT NULL ORDER BY opted_out_at DESC`,
+    sql`SELECT id, phone, email, name, opted_out_at FROM contacts WHERE opted_out_at IS NOT NULL ORDER BY opted_out_at DESC`,
   );
 
   app.post('/api/opt-outs', async (req, reply) => {
-    const phone = normalizePhone((req.body as Body).phone ?? '');
-    if (!phone) return reply.code(400).send({ error: 'Telefone inválido' });
+    const raw = String((req.body as Body).phone ?? '').trim();
+    // E-mail: bloqueia todos os contatos com esse endereço (ou cria um contato só com ele).
+    if (raw.includes('@')) {
+      const email = normalizeEmail(raw);
+      if (!email) return reply.code(400).send({ error: 'E-mail inválido' });
+      let ids = await sql<{ id: number }[]>`SELECT id FROM contacts WHERE email_key = ${email}`;
+      if (!ids.length) {
+        ids = await sql<{ id: number }[]>`
+          INSERT INTO contacts (email, email_key) VALUES (${email}, ${email})
+          ON CONFLICT (email_key) WHERE phone_key IS NULL DO UPDATE SET email = excluded.email
+          RETURNING id`;
+      }
+      for (const c of ids) await optOutContact(Number(c.id));
+      return { ok: true };
+    }
+    const phone = normalizePhone(raw);
+    if (!phone) return reply.code(400).send({ error: 'Telefone ou e-mail inválido' });
     const [contact] = await sql<{ id: number }[]>`
       INSERT INTO contacts (phone, phone_key, phone_keys) VALUES (${phone}, ${phoneKey(phone)}, ${sql.array([phoneKey(phone)])})
       ON CONFLICT (phone_key) DO UPDATE SET phone_key = excluded.phone_key

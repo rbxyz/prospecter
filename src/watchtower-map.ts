@@ -45,6 +45,7 @@ export function prospectToContact(p: WtProspect): ContactInput {
   const cidade = pasta.includes(' - ') ? pasta.slice(pasta.lastIndexOf(' - ') + 3).trim() : '';
   return {
     phonesRaw: p.telefone ?? '',
+    emailRaw: p.email ?? '',
     name: contato || empresa,
     wtProspectId: p.id,
     vars: {

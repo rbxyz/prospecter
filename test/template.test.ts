@@ -49,3 +49,9 @@ test('renderChecked bloqueia variável vazia e sobra de marcação', () => {
   const leftover = renderChecked('Código {ABC}', vars);
   assert.equal(leftover.problems.length, 1);
 });
+
+test('{{lead}} é o id do contato, ou "teste" na prévia', () => {
+  const link = 'https://x.app/?utm_content=lead_{{lead}}';
+  assert.equal(renderTemplate(link, contactVars({ name: 'Ana', phone: '1', vars: {}, contact_id: 862 })), 'https://x.app/?utm_content=lead_862');
+  assert.equal(renderTemplate(link, vars), 'https://x.app/?utm_content=lead_teste');
+});

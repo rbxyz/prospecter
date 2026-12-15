@@ -162,14 +162,42 @@ function qrCard(i) {
       </div>`;
 }
 
+/** Card de uma conta de e-mail (SMTP): remetente, servidor, último teste de conexão. */
+function emailCard(i) {
+  const e = i.email;
+  const ok = e.status === 'connected';
+  return `
+      <div class="card" data-name="${esc(i.name)}" data-provider="email">
+        <header>
+          <h4>${esc(i.name)} <span class="badge kind-email">E-mail</span></h4>
+          <span class="badge ${ok ? 'open' : 'close'}">${ok ? 'Conexão OK' : e.status === 'error' ? 'Com erro' : 'Não testada'}</span>
+        </header>
+        <div class="meta">${esc(e.fromName ? `${e.fromName} <${e.fromEmail}>` : e.fromEmail)}</div>
+        <div class="hint">${e.transport === 'hostinger' ? 'Mail API da Hostinger' : `${esc(e.host)}:${e.port} · ${e.secure ? 'TLS' : 'STARTTLS'}${e.user ? ` · ${esc(e.user)}` : ''}`}${e.checkedAt ? ` · testada em ${fmtDate(e.checkedAt)}` : ''}</div>
+        ${e.error ? `<div class="waiting">⚠️ ${esc(e.error)}<br>A conta saiu dos disparos: corrija e clique em "Testar conexão".</div>` : ''}
+        <div class="stats"><span>Enviados hoje: <b>${i.sentToday}</b> / ${i.dailyLimit}</span></div>
+        <div class="row" style="margin-top:8px">
+          <label>Limite diário<input type="number" min="1" value="${i.dailyLimit}" data-act="limit"></label>
+          <label class="check"><input type="checkbox" ${i.enabled ? 'checked' : ''} data-act="enabled"> Usar nos disparos</label>
+        </div>
+        <div class="actions">
+          <button data-act="email-check">Testar conexão</button>
+          <button data-act="email-edit">Editar</button>
+          <button class="danger" data-act="delete">Excluir</button>
+        </div>
+      </div>`;
+}
+
+const CARD_BY_PROVIDER = { cloud: cloudCard, email: emailCard };
+
 async function loadInstances() {
   instances = await api('/api/instances');
   const list = $('#instance-list');
   if (instances.length === 0) {
-    list.innerHTML = '<div class="empty">Nenhum número ainda. Adicione um por QR Code ou um número Coex acima.</div>';
+    list.innerHTML = '<div class="empty">Nenhum número ainda. Adicione um por QR Code, um número Coex ou uma conta de e-mail acima.</div>';
     return;
   }
-  list.innerHTML = instances.map((i) => (i.provider === 'cloud' ? cloudCard(i) : qrCard(i))).join('');
+  list.innerHTML = instances.map((i) => (CARD_BY_PROVIDER[i.provider] ?? qrCard)(i)).join('');
 }
 
 /** Recarrega a aba aberta depois de uma ação num número (a mesma ação existe em Números e em Coex). */
@@ -190,10 +218,14 @@ function onNumberClick(e) {
 
   if (act === 'connect') run(() => openQr(name));
   if (act === 'logout' && confirm(`Desconectar ${name} do WhatsApp?`)) post('logout');
+  if (act === 'email-check') post('email-check', undefined, 'Conexão OK: a conta está nos disparos');
+  if (act === 'email-edit') openEmailForm(instances.find((i) => i.name === name));
   if (act === 'delete') {
     const msg = cloudNumber
       ? `Tirar ${name} do Prospecter?\n\nO número continua conectado à Cloud API até ser desconectado pelo celular (WhatsApp Business → Configurações → Conta → Business Platform).`
-      : `Excluir o número ${name}? A sessão do WhatsApp será removida.`;
+      : card.dataset.provider === 'email'
+        ? `Excluir a conta de e-mail ${name}? O histórico de envios continua nas campanhas.`
+        : `Excluir o número ${name}? A sessão do WhatsApp será removida.`;
     if (confirm(msg)) run(async () => (await api(`/api/instances/${name}`, { method: 'DELETE' }), reloadCurrent()));
   }
   if (act === 'cloud-refresh') post('cloud-refresh', undefined, 'Número conferido na Meta');
@@ -255,6 +287,91 @@ $('#form-cloud').addEventListener('submit', (e) => {
     } catch (err) {
       $('#cloud-result').textContent = '';
       throw err;
+    }
+  });
+});
+
+// ---------- Contas de e-mail (SMTP ou Mail API da Hostinger) ----------
+/** Mostra só os campos da forma de envio escolhida (e só exige os dela). */
+function showEmailTransport() {
+  const f = $('#form-email');
+  const t = f.transport.value;
+  f.querySelectorAll('[data-transport]').forEach((el) => (el.hidden = el.dataset.transport !== t));
+  f.host.required = t === 'smtp';
+  f.fromEmail.required = t === 'smtp';
+}
+
+function openEmailForm(account = null) {
+  const f = $('#form-email');
+  f.reset();
+  $('#email-result').textContent = '';
+  $('#email-form-title').textContent = account ? `Editar ${account.name}` : 'Adicionar conta de e-mail';
+  f.editing.value = account?.name ?? '';
+  f.name.readOnly = Boolean(account);
+  f.password.placeholder = account ? 'em branco = mantém a senha salva' : '';
+  f.apiToken.placeholder = account ? 'em branco = mantém o token salvo' : '';
+  f.transport.disabled = Boolean(account);
+  if (account) {
+    const e = account.email;
+    f.name.value = account.name;
+    f.transport.value = e.transport ?? 'smtp';
+    f.host.value = e.host ?? '';
+    f.port.value = e.port ?? 587;
+    f.secure.checked = Boolean(e.secure);
+    f.user.value = e.user ?? '';
+    f.fromName.value = e.fromName ?? '';
+    f.fromEmail.value = e.fromEmail ?? '';
+    f.replyTo.value = e.replyTo ?? '';
+  }
+  showEmailTransport();
+  $('#dlg-email').showModal();
+}
+
+$('#form-email').transport.addEventListener('change', showEmailTransport);
+
+document.addEventListener('click', (e) => {
+  if (e.target.closest('[data-open-email]')) openEmailForm();
+});
+
+// Porta 465 = TLS direto; 587 = STARTTLS.
+$('#form-email').port.addEventListener('change', (e) => {
+  if (e.target.value === '465') $('#form-email').secure.checked = true;
+  if (e.target.value === '587') $('#form-email').secure.checked = false;
+});
+
+$('#form-email').addEventListener('submit', (e) => {
+  if (e.submitter?.value !== 'save') return;
+  e.preventDefault();
+  const f = e.target;
+  const editing = f.editing.value;
+  const transport = f.transport.value;
+  const body = {
+    name: f.name.value.trim(),
+    transport,
+    apiToken: f.apiToken.value.trim(),
+    host: f.host.value.trim(),
+    port: Number(f.port.value),
+    secure: f.secure.checked,
+    user: f.user.value.trim(),
+    password: f.password.value,
+    fromName: f.fromName.value.trim(),
+    fromEmail: f.fromEmail.value.trim(),
+    replyTo: f.replyTo.value.trim(),
+  };
+  run(async () => {
+    $('#email-result').textContent = transport === 'hostinger' ? 'Conferindo o token na Hostinger…' : 'Conectando ao servidor SMTP…';
+    try {
+      if (editing) await api(`/api/instances/${editing}/email-check`, { method: 'POST', body });
+      else await api('/api/instances/email', { method: 'POST', body });
+      $('#email-result').textContent =
+        transport === 'hostinger'
+          ? '✅ Token e caixa confirmados na Hostinger. A conta já pode ser usada nas campanhas de e-mail.'
+          : '✅ Login no servidor SMTP confirmado. A conta já pode ser usada nas campanhas de e-mail.';
+      f.password.value = '';
+      f.apiToken.value = '';
+      reloadCurrent();
+    } catch (err) {
+      $('#email-result').textContent = `⚠️ ${err.message}`;
     }
   });
 });
@@ -583,7 +700,7 @@ async function loadCampaigns() {
       <div class="card" data-id="${c.id}">
         <header><h4>${esc(c.name)}</h4><span class="badge ${c.status}">${CAMPAIGN_LABEL[c.status]}</span></header>
         <div class="meta">
-          ${c.provider === 'cloud' ? `<span class="badge kind-cloud">Coex · ${esc(c.cloud_template?.name ?? '')}</span>` : '<span class="badge kind-qr">QR Code</span>'} ${c.window_start}–${c.window_end} · ${esc(days)} · intervalo ${c.delay_min_s}–${c.delay_max_s}s${c.random_times ? ' · horários sorteados' : ''} ·
+          ${c.provider === 'cloud' ? `<span class="badge kind-cloud">Coex · ${esc(c.cloud_template?.name ?? '')}</span>` : c.provider === 'email' ? '<span class="badge kind-email">E-mail</span>' : '<span class="badge kind-qr">QR Code</span>'} ${c.window_start}–${c.window_end} · ${esc(days)} · intervalo ${c.delay_min_s}–${c.delay_max_s}s${c.random_times ? ' · horários sorteados' : ''} ·
           ${c.instances.length ? esc(c.instances.join(', ')) : 'todos os números'}
         </div>
         ${c.waiting ? `<div class="waiting">⏸ ${esc(c.waiting)}</div>` : ''}
@@ -592,10 +709,10 @@ async function loadCampaigns() {
           <span>Total <b>${c.total}</b></span><span>Na fila <b>${c.pending}</b></span><span>Enviadas <b>${c.sent}</b></span>
           ${c.provider === 'cloud' ? `<span>Entregues <b>${c.delivered}</b></span><span>Lidas <b>${c.read}</b></span>` : ''}
           <span>Responderam <b>${c.replied}</b></span><span>Falhas <b>${c.failed}</b></span>
-          <span>Sem WhatsApp <b>${c.invalid}</b></span><span>Puladas <b>${c.skipped}</b></span>
+          <span>${c.provider === 'email' ? 'E-mail inválido' : 'Sem WhatsApp'} <b>${c.invalid}</b></span><span>Puladas <b>${c.skipped}</b></span>
           ${c.blocked ? `<span style="color:var(--danger)">Bloqueadas <b>${c.blocked}</b></span>` : ''}
         </div>
-        <pre>${esc(c.template)}</pre>
+        <pre>${c.provider === 'email' ? `Assunto: ${esc(c.subject ?? '')}\n\n` : ''}${esc(c.template)}</pre>
         <div class="actions">
           ${c.status === 'running' ? '<button data-act="pause">Pausar</button>' : ''}
           ${c.status !== 'running' && c.pending > 0 ? '<button class="primary" data-act="start">Iniciar</button>' : ''}
@@ -657,6 +774,7 @@ async function openCampaignForm(campaign, preset = null) {
   if (campaign) {
     form.name.value = campaign.name;
     if (campaign.provider !== 'cloud') form.template.value = campaign.template;
+    form.subject.value = campaign.subject ?? '';
     form.delayMinS.value = campaign.delay_min_s;
     form.delayMaxS.value = campaign.delay_max_s;
     form.windowStart.value = campaign.window_start;
@@ -677,8 +795,11 @@ async function renderProviderFields() {
   const form = $('#form-campaign');
   const provider = form.provider.value;
   const cloud = provider === 'cloud';
+  const email = provider === 'email';
   $('#campaign-evolution').hidden = cloud;
   $('#campaign-cloud').hidden = !cloud;
+  $('#campaign-subject').hidden = !email;
+  $('#campaign-email-hint').hidden = !email;
 
   const selected = new Set(editingCampaign?.instances ?? []);
   const own = instances.filter((i) => (i.provider ?? 'evolution') === provider);
@@ -689,7 +810,8 @@ async function renderProviderFields() {
           `<label><input type="checkbox" name="instances" value="${esc(i.name)}" ${selected.has(i.name) ? 'checked' : ''}> ${esc(i.name)}
            <span class="badge ${i.state}">${STATE_LABEL[i.state]}</span></label>`,
       )
-      .join('') || `<span class="hint">Nenhum número ${cloud ? 'Coex (Cloud API)' : 'por QR Code'} cadastrado ainda.</span>`;
+      .join('') ||
+    `<span class="hint">${email ? 'Nenhuma conta de e-mail cadastrada ainda (aba Números → + Conta de e-mail).' : `Nenhum número ${cloud ? 'Coex (Cloud API)' : 'por QR Code'} cadastrado ainda.`}</span>`;
 
   $('#campaign-preview').innerHTML = '';
   if (!cloud) {
@@ -759,7 +881,11 @@ $('#btn-preview').addEventListener('click', () =>
     const form = $('#form-campaign');
     const cloud = form.provider.value === 'cloud';
     if (cloud && !cloudTemplateFromForm()) return toast('Escolha um template');
-    const body = cloud ? { cloudTemplate: cloudTemplateFromForm() } : { template: form.template.value };
+    const body = cloud
+      ? { cloudTemplate: cloudTemplateFromForm() }
+      : form.provider.value === 'email'
+        ? { template: form.template.value, subject: form.subject.value }
+        : { template: form.template.value };
     const { samples, errors } = await api('/api/preview', { method: 'POST', body });
     $('#campaign-preview').innerHTML = errors.length
       ? errors.map((e) => `<p class="error">⚠️ ${esc(e)}</p>`).join('')
@@ -776,6 +902,7 @@ $('#form-campaign').addEventListener('submit', (e) => {
     name: f.name.value.trim(),
     provider: f.provider.value,
     ...(cloud ? { cloudTemplate: cloudTemplateFromForm() } : { template: f.template.value }),
+    ...(f.provider.value === 'email' ? { subject: f.subject.value.trim() } : {}),
     instances: $$('input[name=instances]:checked', f).map((i) => i.value),
     weekdays: $$('input[name=weekdays]:checked', f).map((i) => Number(i.value)),
     delayMinS: Number(f.delayMinS.value),
@@ -788,6 +915,7 @@ $('#form-campaign').addEventListener('submit', (e) => {
   if (body.weekdays.length === 0) return toast('Escolha pelo menos um dia da semana');
   if (cloud && !body.cloudTemplate) return toast('Escolha um template aprovado');
   if (!cloud && !body.template.trim()) return toast('Escreva a mensagem');
+  if (f.provider.value === 'email' && !body.subject) return toast('Escreva o assunto');
   run(async () => {
     const id = f.id.value;
     const saved = await api(id ? `/api/campaigns/${id}` : '/api/campaigns', { method: id ? 'PATCH' : 'POST', body });
@@ -824,7 +952,7 @@ $('#form-import').addEventListener('submit', (e) => {
     const r = await api(`/api/campaigns/${f.id.value}/contacts`, { method: 'POST', body: { input: f.input.value } });
     $('#import-result').textContent =
       `Linhas lidas: ${r.received}\nAdicionados à fila: ${r.queued}\nJá estavam na campanha: ${r.alreadyInCampaign}\nJá receberam mensagem antes (não serão enviados): ${r.alreadyContacted}\n` +
-      `Duplicados no arquivo: ${r.duplicatesInFile}\nTelefones inválidos: ${r.invalid.length}` +
+      `Duplicados no arquivo: ${r.duplicatesInFile}\nSem telefone/e-mail válido para o canal da campanha: ${r.invalid.length}` +
       (r.invalid.length ? `\n  ${r.invalid.slice(0, 20).join(', ')}${r.invalid.length > 20 ? '…' : ''}` : '');
     loadCampaigns();
   });
@@ -842,13 +970,14 @@ function openMessages(campaign) {
 
 async function loadMessages() {
   const status = $('#messages-filter').value;
+  const email = messagesCampaign.provider === 'email';
   const rows = await api(`/api/campaigns/${messagesCampaign.id}/messages${status ? `?status=${status}` : ''}`);
   $('#messages-list').innerHTML =
     rows
       .map(
         (m) => `<tr>
-          <td><span class="badge ${m.status}">${MESSAGE_LABEL[m.status]}</span>${m.read_at ? ' · lida' : m.delivered_at ? ' · entregue' : ''}</td>
-          <td>${esc(m.name || '—')}</td><td>${esc(fmtPhone(m.phone))}</td><td>${esc(m.instance ?? '—')}</td>
+          <td><span class="badge ${m.status}">${email && m.status === 'invalid' ? 'E-mail inválido' : MESSAGE_LABEL[m.status]}</span>${m.read_at ? ' · lida' : m.delivered_at ? ' · entregue' : ''}</td>
+          <td>${esc(m.name || '—')}</td><td>${esc(email ? m.email ?? '—' : fmtPhone(m.phone))}</td><td>${esc(m.instance ?? '—')}</td>
           <td>${fmtDate(m.sent_at)}</td><td>${fmtDate(m.replied_at)}</td>
           <td>${esc(m.error ?? m.text ?? '')}</td></tr>`,
       )
@@ -875,7 +1004,7 @@ function renderSamples(samples) {
   return samples
     .map(
       (s) =>
-        `<p class="hint">${esc(s.name || 'sem nome')} · ${esc(fmtPhone(s.phone))}${s.problems.length ? ' · <b style="color:var(--danger)">bloqueada</b>' : ''}</p>` +
+        `<p class="hint">${esc(s.name || 'sem nome')} · ${esc(s.email && !s.phone ? s.email : fmtPhone(s.phone))}${s.problems.length ? ' · <b style="color:var(--danger)">bloqueada</b>' : ''}</p>` +
         `<div>${esc(s.text)}</div>`,
     )
     .join('');
@@ -907,13 +1036,27 @@ async function openTest(campaign) {
   instances = await api('/api/instances');
   const provider = campaign.provider ?? 'evolution';
   const open = instances.filter((i) => i.state === 'open' && (i.provider ?? 'evolution') === provider);
-  if (open.length === 0) return toast(provider === 'cloud' ? 'Cadastre um número Coex (Cloud API) antes de testar' : 'Conecte pelo menos um número antes de testar');
+  if (open.length === 0) {
+    return toast(
+      provider === 'cloud'
+        ? 'Cadastre um número Coex (Cloud API) antes de testar'
+        : provider === 'email'
+          ? 'Cadastre uma conta de e-mail com a conexão testada antes de testar'
+          : 'Conecte pelo menos um número antes de testar',
+    );
+  }
   if (provider === 'cloud' && !confirm('O teste envia o template de verdade pela Cloud API e é cobrado como qualquer mensagem entregue. Continuar?')) return;
   const form = $('#form-test');
   form.reset();
   form.template.value = campaign.template;
   form.campaignId.value = campaign.id;
   form.instance.innerHTML = open.map((i) => `<option>${esc(i.name)}</option>`).join('');
+  const email = provider === 'email';
+  $('#test-instance-label').textContent = email ? 'Enviar pela conta' : 'Enviar pelo número';
+  $('#test-phone-wrap').hidden = email;
+  $('#test-email-wrap').hidden = !email;
+  form.phone.required = !email;
+  form.email.required = email;
   $('#test-result').textContent = '';
   $('#dlg-test').showModal();
 }
@@ -928,6 +1071,7 @@ $('#form-test').addEventListener('submit', (e) => {
       body: {
         instance: f.instance.value,
         phone: f.phone.value,
+        email: f.email.value,
         name: f.name.value,
         template: f.template.value,
         campaignId: f.campaignId.value,
@@ -960,7 +1104,7 @@ async function loadOptOuts() {
     rows
       .map(
         (r) => `<tr data-id="${r.id}">
-          <td>${esc(fmtPhone(r.phone))}</td><td>${esc(r.name || '—')}</td><td>${fmtDate(r.opted_out_at)}</td>
+          <td>${esc(r.phone ? fmtPhone(r.phone) : r.email ?? '—')}</td><td>${esc(r.name || '—')}</td><td>${fmtDate(r.opted_out_at)}</td>
           <td><button data-act="restore">Reativar</button></td></tr>`,
       )
       .join('') || '<tr><td colspan="4" class="empty">Ninguém descadastrado.</td></tr>';

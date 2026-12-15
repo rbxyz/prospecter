@@ -23,14 +23,25 @@ export function prettyName(name: string): string {
     .join(' ');
 }
 
-/** Variáveis disponíveis para um contato: colunas do CSV + nome/primeiro_nome/telefone. */
-export function contactVars(contact: { name: string; phone: string; vars: Record<string, unknown> }): TemplateVars {
+/**
+ * Variáveis disponíveis para um contato: colunas do CSV + nome/primeiro_nome/telefone/email e
+ * {{lead}} (id do contato, ou "teste" sem contato), para links rastreáveis (utm_content=lead_{{lead}}).
+ */
+export function contactVars(contact: {
+  name: string;
+  phone: string | null;
+  email?: string | null;
+  contact_id?: number | string | null;
+  vars: Record<string, unknown>;
+}): TemplateVars {
   const vars: TemplateVars = {};
   for (const [k, v] of Object.entries(contact.vars ?? {})) vars[varKey(k)] = v == null ? '' : String(v);
-  const name = prettyName(contact.name);
+  const name = prettyName(contact.name ?? '');
   vars.nome = name;
   vars.primeiro_nome = name.split(/\s+/)[0] ?? '';
-  vars.telefone = contact.phone;
+  vars.telefone = contact.phone ?? '';
+  if (contact.email) vars.email = contact.email;
+  vars.lead = contact.contact_id != null && contact.contact_id !== '' ? String(contact.contact_id) : 'teste';
   return vars;
 }
 

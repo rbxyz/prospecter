@@ -4,11 +4,15 @@ import type postgres from 'postgres';
 import { config } from './config.ts';
 import { ALREADY_CONTACTED, wasContacted } from './contacts.ts';
 import { sql } from './db.ts';
+import { emailAccount, emailOptedOut, sendEmail, setEmailStatus, SmtpError, unsubscribeUrl } from './email.ts';
+import { buildEmail, classifyHostingerError, classifySmtpError, renderEmail } from './email-map.ts';
+import { HostingerError } from './hostinger-mail.ts';
 import { evolution, EvolutionError, type EvolutionInstance } from './evolution.ts';
 import {
   cloudCredentials,
   evolutionInstances,
   isConnected,
+  LOCAL_INSTANCE_COLUMNS,
   sentTodayByInstance,
   setCachedState,
   setCloudStatus,
@@ -38,9 +42,11 @@ export interface Campaign {
   weekdays: number[];
   skip_replied: boolean;
   random_times: boolean;
-  /** evolution = texto livre pelo QR; cloud = template aprovado pela Cloud API (Coex). */
+  /** evolution = texto livre pelo QR; cloud = template aprovado pela Cloud API (Coex); email = SMTP. */
   provider: Provider;
   cloud_template: CloudTemplate | null;
+  /** Assunto das campanhas de e-mail (mesmo motor de template da mensagem). */
+  subject: string | null;
 }
 
 /** O número serve para a campanha: mesmo canal e, na Cloud API, a WABA onde o template existe. */
@@ -56,8 +62,10 @@ interface QueuedMessage {
   id: number;
   attempts: number;
   contact_id: number;
-  phone: string;
+  phone: string | null;
   alt_phones: string[];
+  email: string | null;
+  email_key: string | null;
   name: string;
   vars: Record<string, unknown>;
   opted_out_at: Date | null;
@@ -121,7 +129,7 @@ async function tick(): Promise<void> {
     const [remote, sentToday, local] = await Promise.all([
       remoteOrEmpty(),
       sentTodayByInstance(),
-      sql<LocalInstance[]>`SELECT name, daily_limit, enabled, provider, cloud_status, waba_id FROM instances WHERE enabled`,
+      sql<LocalInstance[]>`SELECT ${sql(LOCAL_INSTANCE_COLUMNS)} FROM instances WHERE enabled`,
     ]);
     const now = Date.now();
     const available = local.filter(
@@ -196,7 +204,7 @@ export async function waitingReasons(campaigns: Campaign[]): Promise<Map<string,
   }
   const [sentToday, local] = await Promise.all([
     sentTodayByInstance(),
-    sql<LocalInstance[]>`SELECT name, daily_limit, enabled, provider, cloud_status, waba_id FROM instances`,
+    sql<LocalInstance[]>`SELECT ${sql(LOCAL_INSTANCE_COLUMNS)} FROM instances`,
   ]);
 
   const now = new Date();
@@ -220,7 +228,9 @@ export async function waitingReasons(campaigns: Campaign[]): Promise<Map<string,
         String(c.id),
         c.provider === 'cloud'
           ? 'Nenhum número da Cloud API (Coex) conectado e habilitado na WABA do template'
-          : 'Nenhum número conectado e habilitado para esta campanha',
+          : c.provider === 'email'
+            ? 'Nenhuma conta de e-mail (SMTP) com conexão testada e habilitada para esta campanha'
+            : 'Nenhum número conectado e habilitado para esta campanha',
       );
       continue;
     }
@@ -263,7 +273,7 @@ async function claimNext(campaignId: number): Promise<QueuedMessage | null> {
     SET status = 'sending', attempts = m.attempts + 1
     FROM next, contacts c
     WHERE m.id = next.id AND c.id = m.contact_id
-    RETURNING m.id, m.attempts, m.contact_id, c.phone, c.alt_phones, c.name, c.vars,
+    RETURNING m.id, m.attempts, m.contact_id, c.phone, c.alt_phones, c.email, c.email_key, c.name, c.vars,
               c.opted_out_at, c.last_reply_at, c.wt_prospect_id`;
   return row ?? null;
 }
@@ -283,15 +293,15 @@ async function markSkipped(id: number, reason: string, status: 'skipped' | 'inva
 }
 
 /** Após um envio: anota no histórico do prospecto e, se configurado, muda a etapa (ex.: Novo → Iniciado atendimento). */
-async function recordInWatchtower(prospectId: string, campaign: Campaign, from: string, number: string, text: string): Promise<void> {
+async function recordInWatchtower(prospectId: string, campaign: Campaign, from: string, to: string, text: string): Promise<void> {
   try {
     const wt = await getSettings();
     if (wt.annotateSends) {
-      const via = campaign.provider === 'cloud' ? ', pela Cloud API' : '';
-      await enqueueNote(
-        prospectId,
-        `Prospecter: mensagem enviada por WhatsApp para ${number} (número ${from}${via}, campanha "${campaign.name}").\n\n${text}`,
-      );
+      const note =
+        campaign.provider === 'email'
+          ? `Prospecter: e-mail enviado para ${to} (conta ${from}, campanha "${campaign.name}").\n\n${text}`
+          : `Prospecter: mensagem enviada por WhatsApp para ${to} (número ${from}${campaign.provider === 'cloud' ? ', pela Cloud API' : ''}, campanha "${campaign.name}").\n\n${text}`;
+      await enqueueNote(prospectId, note);
     }
     if (wt.moveEnabled && wt.moveTrigger === 'send' && wt.moveFromStageId && wt.moveToStageId) {
       await enqueueMove(prospectId, wt.moveFromStageId, wt.moveToStageId);
@@ -318,16 +328,20 @@ async function failAttempt(campaign: Campaign, msg: QueuedMessage, instance: str
   await sql`
     UPDATE messages SET status = ${status}, error = ${error}, instance = NULL
     WHERE id = ${msg.id}`;
-  console.warn(`[worker] campanha ${campaign.id}: falha ao enviar para ${msg.phone} via ${instance}: ${error}`);
+  console.warn(`[worker] campanha ${campaign.id}: falha ao enviar para ${msg.phone ?? msg.email} via ${instance}: ${error}`);
   return true;
 }
 
-/** Registra no send_ledger os telefones e o prospecto do contato, na mesma transação do "sent". */
-function recordSend(tx: postgres.TransactionSql, campaign: Campaign, msg: QueuedMessage, number: string) {
+/**
+ * Registra no send_ledger os telefones, o e-mail e o prospecto do contato, na mesma transação do "sent".
+ * `number` é o telefone que recebeu (pode ser um alternativo); null nos envios por e-mail.
+ */
+function recordSend(tx: postgres.TransactionSql, campaign: Campaign, msg: QueuedMessage, number: string | null) {
   return tx`
-    INSERT INTO send_ledger (phone_key, wt_prospect_id, source)
-    SELECT DISTINCT k, c.wt_prospect_id, ${`campanha ${campaign.id}`}
-    FROM contacts c, unnest(c.phone_keys || ${phoneKey(number)}::text) AS k
+    INSERT INTO send_ledger (phone_key, wt_prospect_id, email_key, source)
+    SELECT DISTINCT k, c.wt_prospect_id, c.email_key, ${`campanha ${campaign.id}`}
+    FROM contacts c
+    LEFT JOIN LATERAL unnest(c.phone_keys || ${tx.array(number ? [phoneKey(number)] : [])}::text[]) AS k ON true
     WHERE c.id = ${msg.contact_id}`;
 }
 
@@ -337,6 +351,8 @@ async function send(campaign: Campaign, msg: QueuedMessage, instance: string): P
   if (campaign.skip_replied && msg.last_reply_at) return markSkipped(msg.id, 'contato já respondeu antes');
   // Nunca envia duas vezes para a mesma pessoa, nem em campanhas diferentes.
   if (await wasContacted(msg.contact_id)) return markSkipped(msg.id, ALREADY_CONTACTED);
+  if (campaign.provider === 'email') return sendByEmail(campaign, msg, instance);
+  if (!msg.phone) return markSkipped(msg.id, 'contato sem telefone', 'invalid');
   if (campaign.provider === 'cloud') return sendCloud(campaign, msg, instance);
 
   // Validação final: nunca envia com variável vazia ou marcação de template sobrando no texto.
@@ -345,7 +361,7 @@ async function send(campaign: Campaign, msg: QueuedMessage, instance: string): P
 
   await sql`UPDATE messages SET instance = ${instance} WHERE id = ${msg.id}`;
   try {
-    const number = await pickWhatsappNumber(instance, [msg.phone, ...(msg.alt_phones ?? [])]);
+    const number = await pickWhatsappNumber(instance, [msg.phone!, ...(msg.alt_phones ?? [])]);
     if (!number) {
       const tried = 1 + (msg.alt_phones?.length ?? 0);
       return markSkipped(msg.id, tried > 1 ? `nenhum dos ${tried} telefones tem WhatsApp` : 'número sem WhatsApp', 'invalid');
@@ -394,7 +410,7 @@ async function sendCloud(campaign: Campaign, msg: QueuedMessage, instance: strin
   if (!creds) return failAttempt(campaign, msg, instance, 'número da Cloud API não encontrado');
 
   await sql`UPDATE messages SET instance = ${instance} WHERE id = ${msg.id}`;
-  const number = msg.phone;
+  const number = msg.phone!;
   try {
     const res = await cloud.sendTemplate(creds.access_token, creds.phone_number_id, number, t, parameters);
     const waId = res.messages?.[0]?.id ?? null;
@@ -455,6 +471,68 @@ async function sendCloud(campaign: Campaign, msg: QueuedMessage, instance: strin
           UPDATE messages SET status = 'pending', attempts = greatest(attempts - 1, 0), error = ${error}, instance = NULL
           WHERE id = ${msg.id}`;
         console.warn(`[worker] ${instance} tirado dos disparos: ${error}`);
+        return true;
+      default:
+        return failAttempt(campaign, msg, instance, error);
+    }
+  }
+}
+
+/**
+ * Envio por e-mail (SMTP). Sempre com o rodapé e o cabeçalho List-Unsubscribe de descadastro.
+ * Endereço recusado (5.1.x) vira "invalid"; problema da conta (autenticação, conexão, cota) tira a conta
+ * dos disparos e devolve a mensagem para a fila sem gastar tentativa, como nas contas da Cloud API.
+ */
+async function sendByEmail(campaign: Campaign, msg: QueuedMessage, instance: string): Promise<boolean> {
+  if (!msg.email || !msg.email_key) return markSkipped(msg.id, 'contato sem e-mail', 'invalid');
+  if (await emailOptedOut(msg.email_key)) return markSkipped(msg.id, 'contato pediu para sair');
+  const { subject, text, problems } = renderEmail(campaign, contactVars(msg));
+  if (problems.length) return markSkipped(msg.id, `bloqueada: ${problems.join('; ')}`, 'blocked');
+
+  const account = await emailAccount(instance);
+  if (!account) return failAttempt(campaign, msg, instance, 'conta de e-mail não encontrada');
+
+  await sql`UPDATE messages SET instance = ${instance} WHERE id = ${msg.id}`;
+  const message = buildEmail({
+    from: { name: account.from_name, email: account.from_email },
+    replyTo: account.reply_to,
+    to: { name: msg.name, email: msg.email },
+    subject,
+    text,
+    unsubscribeUrl: unsubscribeUrl(msg.contact_id),
+  });
+  const stored = `Assunto: ${message.subject}\n\n${text}`;
+  try {
+    const res = await sendEmail(account, message);
+    await sql.begin(async (tx) => {
+      await tx`
+        UPDATE messages
+        SET status = 'sent', text = ${stored}, to_email = ${msg.email}, sent_at = now(),
+            email_message_id = ${res.messageId}, error = NULL
+        WHERE id = ${msg.id}`;
+      await recordSend(tx, campaign, msg, null);
+    });
+    console.log(`[worker] campanha ${campaign.id}: e-mail enviado para ${msg.email} via ${instance}`);
+    if (msg.wt_prospect_id) await recordInWatchtower(msg.wt_prospect_id, campaign, account.from_email, msg.email, stored);
+    return true;
+  } catch (err) {
+    const error = (err as Error).message.slice(0, 500);
+    const kind =
+      err instanceof SmtpError ? classifySmtpError(err) : err instanceof HostingerError ? classifyHostingerError(err) : null;
+    if (!kind) return failAttempt(campaign, msg, instance, error);
+    switch (kind) {
+      case 'invalid':
+        await markSkipped(msg.id, `e-mail recusado pelo servidor: ${error}`, 'invalid');
+        return true;
+      case 'rejected':
+        await sql`UPDATE messages SET status = 'failed', error = ${`recusado pelo destinatário: ${error}`}, instance = NULL WHERE id = ${msg.id}`;
+        return true;
+      case 'account':
+        await setEmailStatus(instance, 'error', error);
+        await sql`
+          UPDATE messages SET status = 'pending', attempts = greatest(attempts - 1, 0), error = ${error}, instance = NULL
+          WHERE id = ${msg.id}`;
+        console.warn(`[worker] conta de e-mail ${instance} tirada dos disparos: ${error}`);
         return true;
       default:
         return failAttempt(campaign, msg, instance, error);

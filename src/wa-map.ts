@@ -156,3 +156,22 @@ export function toWaContacts(contacts: EvoContact[], messages: WaMessageRow[], l
   }
   return [...byJid.values()];
 }
+
+/**
+ * A Evolution pode guardar a mesma mensagem duas vezes (a cópia do histórico e a que chegou ao vivo).
+ * O upsert em lote falha com id repetido, então junta as cópias: vale o primeiro valor preenchido.
+ */
+export function uniqueMessages(messages: WaMessageRow[]): WaMessageRow[] {
+  const byId = new Map<string, WaMessageRow>();
+  for (const m of messages) {
+    const seen = byId.get(m.wa_id);
+    if (!seen) {
+      byId.set(m.wa_id, { ...m });
+      continue;
+    }
+    for (const k of Object.keys(m) as (keyof WaMessageRow)[]) {
+      if (seen[k] == null && m[k] != null) (seen as any)[k] = m[k];
+    }
+  }
+  return [...byId.values()];
+}

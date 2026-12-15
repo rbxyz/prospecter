@@ -21,11 +21,11 @@ function safeEqual(a: string, b: string): boolean {
   return ab.length === bb.length && timingSafeEqual(ab, bb);
 }
 
-// Basic Auth no painel e na API (o webhook usa o próprio token).
+// Basic Auth no painel e na API (o webhook usa o próprio token; o descadastro por e-mail, o token assinado do link).
 if (config.panelPassword) {
   const expected = 'Basic ' + Buffer.from(`admin:${config.panelPassword}`).toString('base64');
   app.addHook('onRequest', async (req, reply) => {
-    if (req.url.startsWith('/webhook/') || req.url === '/health') return;
+    if (req.url.startsWith('/webhook/') || req.url.startsWith('/unsubscribe/') || req.url === '/health') return;
     if (!safeEqual(req.headers.authorization ?? '', expected)) {
       return reply.code(401).header('www-authenticate', 'Basic realm="Prospecter"').send('Autenticação necessária');
     }

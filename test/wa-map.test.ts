@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { phoneKey } from '../src/phone.ts';
-import { lidPhoneMap, toWaContacts, toWaMessage, type EvoMessage } from '../src/wa-map.ts';
+import { lidPhoneMap, toWaContacts, toWaMessage, uniqueMessages, type EvoMessage } from '../src/wa-map.ts';
 
 const lidReply: EvoMessage = {
   key: {
@@ -80,4 +80,19 @@ test('toWaContacts cria contato para conversa que só aparece nas mensagens', ()
   const contacts = toWaContacts([], [toWaMessage(lidReply)!]);
   assert.equal(contacts.length, 1);
   assert.equal(contacts[0].phone, '555197868713');
+});
+
+test('uniqueMessages junta cópias da mesma mensagem sem perder campos preenchidos', () => {
+  const base = { jid: '5551999999999@s.whatsapp.net', from_me: false, push_name: null, origin: null } as const;
+  const rows = uniqueMessages([
+    { ...base, wa_id: 'A', phone: null, phone_key: null, type: 'conversation', text: null, sent_at: null } as any,
+    { ...base, wa_id: 'B', phone: '5551999999999', phone_key: 'k', type: 'conversation', text: 'oi', sent_at: null } as any,
+    { ...base, wa_id: 'A', phone: '5551999999999', phone_key: 'k', type: null, text: 'olá', sent_at: '2026-12-15T10:00:00Z' } as any,
+  ]);
+  assert.equal(rows.length, 2);
+  const a = rows.find((r) => r.wa_id === 'A')!;
+  assert.equal(a.phone, '5551999999999');
+  assert.equal(a.type, 'conversation');
+  assert.equal(a.text, 'olá');
+  assert.equal(a.sent_at, '2026-12-15T10:00:00Z');
 });

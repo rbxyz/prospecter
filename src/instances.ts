@@ -3,7 +3,7 @@ import { sql } from './db.ts';
 import { evolution, type ConnectionState, type EvolutionInstance } from './evolution.ts';
 import { jidToPhone } from './phone.ts';
 
-export type Provider = 'evolution' | 'cloud';
+export type Provider = 'evolution' | 'cloud' | 'email';
 
 export interface InstanceView {
   name: string;
@@ -29,6 +29,21 @@ export interface InstanceView {
     historyError: string | null;
     createdAt: Date;
   };
+  /** Só nas contas de e-mail (SMTP). A senha nunca vem para cá. */
+  email?: {
+    /** smtp ou hostinger (Mail API). */
+    transport: string;
+    host: string | null;
+    port: number | null;
+    secure: boolean | null;
+    user: string | null;
+    fromName: string | null;
+    fromEmail: string | null;
+    replyTo: string | null;
+    status: string | null;
+    error: string | null;
+    checkedAt: Date | null;
+  };
 }
 
 /** Configuração local de um número, usada pelo disparador. */
@@ -39,6 +54,7 @@ export interface LocalInstance {
   provider: Provider;
   cloud_status: string | null;
   waba_id: string | null;
+  email_status: string | null;
 }
 
 /** Credenciais de um número da Cloud API (nunca vão para o painel). */
@@ -87,10 +103,18 @@ export function setCachedState(name: string, state: ConnectionState): void {
   else cache.at = 0;
 }
 
-/** Número pronto para enviar: QR conectado na Evolution, ou Cloud API sem desconexão/erro. */
-export function isConnected(i: Pick<LocalInstance, 'name' | 'provider' | 'cloud_status'>, remote: Map<string, EvolutionInstance>): boolean {
-  return i.provider === 'cloud' ? i.cloud_status === 'connected' : remote.get(i.name)?.connectionStatus === 'open';
+/** Pronto para enviar: QR conectado na Evolution, Cloud API sem desconexão/erro, ou conta SMTP sem erro. */
+export function isConnected(
+  i: Pick<LocalInstance, 'name' | 'provider' | 'cloud_status' | 'email_status'>,
+  remote: Map<string, EvolutionInstance>,
+): boolean {
+  if (i.provider === 'cloud') return i.cloud_status === 'connected';
+  if (i.provider === 'email') return i.email_status === 'connected';
+  return remote.get(i.name)?.connectionStatus === 'open';
 }
+
+/** Colunas de LocalInstance: o disparador (`tick`) e o `waitingReasons` leem as mesmas. */
+export const LOCAL_INSTANCE_COLUMNS = ['name', 'daily_limit', 'enabled', 'provider', 'cloud_status', 'waba_id', 'email_status'];
 
 export async function cloudCredentials(name: string): Promise<CloudCredentials | null> {
   const [row] = await sql<CloudCredentials[]>`
@@ -115,7 +139,7 @@ export async function sentTodayByInstance(): Promise<Map<string, number>> {
   return new Map(rows.map((r) => [r.instance, r.count]));
 }
 
-/** Lista as instâncias da Evolution e os números da Cloud API junto com as configurações locais. */
+/** Lista as instâncias da Evolution, os números da Cloud API e as contas de e-mail com as configurações locais. */
 export async function listInstances(): Promise<InstanceView[]> {
   // Com a Evolution fora do ar, os números da Cloud API continuam aparecendo.
   const remote = await evolutionInstances(true).catch((err) => {
@@ -139,16 +163,27 @@ export async function listInstances(): Promise<InstanceView[]> {
       history_progress: number | null;
       history_error: string | null;
       created_at: Date;
+      email_transport: string;
+      smtp_host: string | null;
+      smtp_port: number | null;
+      smtp_secure: boolean | null;
+      smtp_user: string | null;
+      from_name: string | null;
+      from_email: string | null;
+      reply_to: string | null;
+      email_error: string | null;
+      email_checked_at: Date | null;
     })[]
   >`
-    SELECT name, daily_limit, enabled, provider, cloud_status, waba_id, phone_number_id, display_phone, verified_name,
-           quality_rating, is_on_biz_app, cloud_error, contacts_sync_at, history_sync_at, history_progress,
-           history_error, created_at
+    SELECT name, daily_limit, enabled, provider, cloud_status, waba_id, email_status, phone_number_id, display_phone,
+           verified_name, quality_rating, is_on_biz_app, cloud_error, contacts_sync_at, history_sync_at, history_progress,
+           history_error, created_at, email_transport, smtp_host, smtp_port, smtp_secure, smtp_user, from_name, from_email, reply_to,
+           email_error, email_checked_at
     FROM instances ORDER BY created_at, name`;
   const sent = await sentTodayByInstance();
 
   return local
-    .filter((l) => l.provider === 'cloud' || remote.has(l.name))
+    .filter((l) => l.provider !== 'evolution' || remote.has(l.name))
     .map((l): InstanceView => {
       const base = { name: l.name, provider: l.provider, dailyLimit: l.daily_limit, enabled: l.enabled, sentToday: sent.get(l.name) ?? 0 };
       if (l.provider === 'cloud') {
@@ -173,6 +208,28 @@ export async function listInstances(): Promise<InstanceView[]> {
           },
         };
       }
+      if (l.provider === 'email') {
+        return {
+          ...base,
+          state: l.email_status === 'connected' ? 'open' : 'close',
+          number: null,
+          profileName: l.from_email,
+          profilePicUrl: null,
+          email: {
+            transport: l.email_transport,
+            host: l.smtp_host,
+            port: l.smtp_port,
+            secure: l.smtp_secure,
+            user: l.smtp_user,
+            fromName: l.from_name,
+            fromEmail: l.from_email,
+            replyTo: l.reply_to,
+            status: l.email_status,
+            error: l.email_error,
+            checkedAt: l.email_checked_at,
+          },
+        };
+      }
       const r = remote.get(l.name)!;
       return {
         ...base,
@@ -184,12 +241,17 @@ export async function listInstances(): Promise<InstanceView[]> {
     });
 }
 
-/** Garante que todas as instâncias apontam o webhook para este Prospecter. */
+/**
+ * Garante que todas as instâncias apontam o webhook para este Prospecter e pedem o histórico completo
+ * ao WhatsApp (só vale na próxima vez que o número for conectado pelo QR Code).
+ */
 export async function syncWebhooks(): Promise<void> {
   const remote = await evolutionInstances(true);
   for (const name of remote.keys()) {
     try {
       await evolution.setWebhook(name);
+      const settings = await evolution.findSettings(name);
+      if (settings && !settings.syncFullHistory) await evolution.setSettings(name, { ...settings, syncFullHistory: true });
     } catch (err) {
       console.warn(`[instances] falha ao configurar webhook de ${name}:`, (err as Error).message);
     }
